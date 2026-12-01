@@ -13,7 +13,9 @@ import {
 import { DEFAULT_PREPROCESS_CONFIG, markdownToHtml } from '@wechatsync/core'
 import * as wordpressAdapter from '../adapters/cms/wordpress'
 import * as metaweblogAdapter from '../adapters/cms/metaweblog'
+import { trackSyncStart, trackCmsSync, updateCumulativeStats } from '../lib/analytics'
 import { createLogger } from '../lib/logger'
+import { withTimeout } from '../lib/timeout'
 
 const logger = createLogger('SyncService')
 
@@ -70,6 +72,8 @@ export interface SyncProgressCallbacks {
 
 export const SYNC_STATE_KEY = 'activeSyncState'
 const MAX_HISTORY_ITEMS = 25
+const PREPROCESS_MESSAGE_TIMEOUT = 3000
+const MAX_PREPROCESS_CANDIDATE_TABS = 4
 
 export const BADGE_COLORS = {
   syncing: '#3B82F6',
@@ -317,6 +321,9 @@ export async function performSync(
   // CMS 内容也需要源平台链接清理，走 content script 预处理
   let cmsArticle = normalizedArticle
   if (cmsPlatformIds.length > 0) {
+    if (dslPlatformIds.length === 0) {
+      trackSyncStart(source, cmsPlatformIds).catch(() => {})
+    }
     const rawHtml = normalizedArticle.html || normalizedArticle.content || ''
     if (rawHtml) {
       // CMS 只需要源平台链接清理，关闭破坏性选项（旧版 CMS 内容是原样直传的）
@@ -402,6 +409,10 @@ export async function performSync(
         message: result.message,
         error: result.error,
       }
+      trackCmsSync(source, account.type, result.success).catch(() => {})
+      if (result.success && dslPlatformIds.length === 0) {
+        updateCumulativeStats([accountId]).catch(() => {})
+      }
       allResults.push(cmsResult)
       syncState.results.push(cmsResult)
       saveSyncState(syncState).catch(() => {})
@@ -471,9 +482,14 @@ async function sendPreprocessMessage(
       }
     }
 
-    for (const tabId of candidateTabIds) {
+    // Bound serial probes before using the dedicated preprocessing page.
+    for (const tabId of candidateTabIds.slice(0, MAX_PREPROCESS_CANDIDATE_TABS)) {
       try {
-        const response = await chrome.tabs.sendMessage(tabId, message)
+        const response = await withTimeout(
+          chrome.tabs.sendMessage(tabId, message),
+          PREPROCESS_MESSAGE_TIMEOUT,
+          'Tab preprocess response timeout'
+        )
         if (response?.platformContents) return response.platformContents
       } catch {
         continue
@@ -522,7 +538,11 @@ async function preprocessViaTemporaryTab(
       chrome.tabs.onUpdated.addListener(listener)
     })
 
-    const response = await chrome.tabs.sendMessage(tabId, message)
+    const response = await withTimeout(
+      chrome.tabs.sendMessage(tabId, message),
+      PREPROCESS_MESSAGE_TIMEOUT,
+      'Temporary tab preprocess response timeout'
+    )
     if (response?.platformContents) {
       logger.debug('Preprocessed via temporary window')
       return response.platformContents
